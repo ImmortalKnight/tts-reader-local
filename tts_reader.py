@@ -187,6 +187,8 @@ HOTKEY_QUIT = _config["hotkey_quit"]
 # --- Other settings (not in config.json) ---
 KOKORO_LANG = "a"              # "a" = American English, "b" = British English
 KOKORO_SAMPLE_RATE = 24000     # Kokoro outputs audio at 24,000 Hz (don't change)
+LINE_PAUSE_S = 0.25            # Silence between spoken lines (list items, headings), at 1x speed
+PARAGRAPH_PAUSE_S = 0.5        # Silence between paragraphs, at 1x speed
 PIPER_DOWNLOAD_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/high"
 OCR_LANGUAGE = "en"            # Language for Windows OCR
 
@@ -747,48 +749,144 @@ def ensure_piper_model():
 # ---------------------------------------------------------------------------
 import re
 
-def clean_text_for_speech(text):
-    """Clean up text so line breaks become natural pauses when spoken.
+_BULLET_MARKER = re.compile(r"^(?:[-–•·▪◦‣*]|\d{1,2}[.)])\s+")
 
-    The TTS engine treats line breaks as just a space, so text like:
-        "Line one\\nLine two"
-    gets read as one long sentence. This function adds punctuation at
-    line endings so the TTS engine pauses naturally.
+
+def clean_text_for_speech(text):
+    """Clean up line structure so it is spoken with natural pauses.
+
+    The result keeps one "\\n" per spoken line (list items, headings) and "\\n\\n" per
+    paragraph; generate_audio_chunks turns those into short pauses. Specifically:
+      - A line that ends without punctuation and is followed by a line starting with a
+        lowercase letter is a sentence wrapped across lines (PDFs, OCR): it is joined to the
+        next line with a space, so the sentence isn't chopped in half.
+      - Any other line without closing punctuation (a bullet, a heading) gets a period, so
+        the engine ends it like a sentence.
+      - Leading bullet markers ("- ", "• ", "1. ") are dropped; they aren't meant to be read.
     """
-    # Split into lines, keeping track of blank lines (paragraph breaks)
-    lines = text.splitlines()
+    lines = [_BULLET_MARKER.sub("", line.strip()) for line in text.splitlines()]
 
     # Characters that already signal a pause to the TTS engine
     pause_punctuation = ".!?;:,"
 
-    cleaned_parts = []
+    result = ""
     for i, line in enumerate(lines):
-        stripped = line.strip()
-
-        # Skip blank lines but mark a paragraph break
-        if not stripped:
-            # Only add a paragraph break if we already have some text
-            if cleaned_parts:
-                cleaned_parts.append("\n\n")
+        if not line:
+            # Blank line = paragraph break (only once we have some text)
+            if result:
+                result = result.rstrip(" \n") + "\n\n"
             continue
 
-        # If the line doesn't end with punctuation, add a period
-        if stripped and stripped[-1] not in pause_punctuation:
-            stripped += "."
-
-        cleaned_parts.append(stripped)
-
-    # Join everything with spaces (paragraph breaks are already "\n\n")
-    result = ""
-    for part in cleaned_parts:
-        if part == "\n\n":
-            result += "\n\n"
-        elif result and not result.endswith("\n"):
-            result += " " + part
+        result += line
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if line[-1] not in pause_punctuation and nxt[:1].islower():
+            result += " "           # wrapped sentence: carry on into the next line
         else:
-            result += part
+            if line[-1] not in pause_punctuation:
+                result += "."
+            result += "\n"
 
     return result.strip()
+
+
+# ---------------------------------------------------------------------------
+# Number and unit rewriting (so the engine reads them the way a person would)
+# ---------------------------------------------------------------------------
+# Kokoro's pronunciation front end (misaki) misreads several common formats. Found in the
+# 2026-12-05 listening test by printing Kokoro's phonemes:
+#   "-3 degrees"   -> "degrees"            (the minus AND the number vanish)
+#   "-$42.10"      -> "dollar forty-two... ten"   (no minus)
+#   "$14,800/MWh"  -> "fourteen, eight hundred slash M W H"  (loses "thousand" and "dollars")
+#   "Version 3.10" -> "three point one"    (drops the trailing zero)
+#   "7:00 pm"      -> "seven zero zero pm"
+#   "$1.5bn"       -> "one... five B N"
+#   "MW", "GW", "kHz" -> spelled out letter by letter
+# These rules rewrite such text into plain words first. Each rule only fires next to a
+# number (or a "/unit"), so ordinary words are left alone. Formats Kokoro already reads well
+# ("$42.10", "38%", "2026", "Q3 FY26", "e.g.") are deliberately not touched.
+
+_UNITS = {  # abbreviation (case-sensitive) -> (singular, plural)
+    "TWh": ("terawatt hour", "terawatt hours"),
+    "GWh": ("gigawatt hour", "gigawatt hours"),
+    "MWh": ("megawatt hour", "megawatt hours"),
+    "kWh": ("kilowatt hour", "kilowatt hours"),
+    "TW": ("terawatt", "terawatts"),
+    "GW": ("gigawatt", "gigawatts"),
+    "MW": ("megawatt", "megawatts"),
+    "kW": ("kilowatt", "kilowatts"),
+    "kV": ("kilovolt", "kilovolts"),
+    "GHz": ("gigahertz", "gigahertz"),
+    "MHz": ("megahertz", "megahertz"),
+    "kHz": ("kilohertz", "kilohertz"),
+    "Hz": ("hertz", "hertz"),
+    "°C": ("degree Celsius", "degrees Celsius"),
+    "°F": ("degree Fahrenheit", "degrees Fahrenheit"),
+    "km/h": ("kilometre per hour", "kilometres per hour"),
+    "km": ("kilometre", "kilometres"),
+    "kg": ("kilogram", "kilograms"),
+    "TB": ("terabyte", "terabytes"),
+    "GB": ("gigabyte", "gigabytes"),
+    "MB": ("megabyte", "megabytes"),
+}
+_UNIT_ALT = "|".join(re.escape(u) for u in sorted(_UNITS, key=len, reverse=True))
+_NUMBER = r"\d[\d,]*(?:\.\d+)?"
+
+_PHONE = re.compile(r"(?<![\w+])((?:\+\d{1,3}|0\d{1,3})(?: \d{2,4}){2,3})(?!\w)")
+_MONEY_MAGNITUDE = re.compile(r"\$(\d+(?:\.\d+)?)\s?(bn|billion|b|mn|million|m|k)\b", re.I)
+_PER_UNIT = re.compile(rf"(\$?)/({_UNIT_ALT})(?!\w)")
+_NUMBER_UNIT = re.compile(rf"(?<![\w.])({_NUMBER})\s?({_UNIT_ALT})(?![\w/])")
+_NEGATIVE = re.compile(r"(?<![\w.])[-−](?=\$?\d)")
+_RANGE = re.compile(r"(?<![\w.-])(\d+(?:\.\d+)?)\s?[-–]\s?(\d+(?:\.\d+)?)(?![\w.-])")
+_TIME = re.compile(r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])(\s?[ap]\.?m\b\.?)?", re.I)
+_DECIMAL = re.compile(r"(?<![\d$£€,.])(\d+)\.(\d+)(?!\d|\.\d)")
+_MAGNITUDES = {"bn": "billion", "billion": "billion", "b": "billion",
+               "mn": "million", "million": "million", "m": "million", "k": "thousand"}
+
+
+def _say_phone(m):
+    groups = m.group(1).split(" ")
+    spoken = []
+    for g in groups:
+        prefix = "plus " if g.startswith("+") else ""
+        spoken.append(prefix + " ".join(g.lstrip("+")))
+    return ", ".join(spoken)
+
+
+def _say_unit(m):
+    number, unit = m.group(1), m.group(2)
+    singular, plural = _UNITS[unit]
+    return f"{number} {singular if number.replace(',', '') == '1' else plural}"
+
+
+def _say_time(m):
+    hour, minute, ampm = int(m.group(1)), m.group(2), m.group(3) or ""
+    if minute == "00":
+        if ampm:
+            spoken = f"{hour}"
+        else:
+            spoken = f"{hour} o'clock" if hour <= 12 else f"{hour} hundred"
+    elif minute.startswith("0"):
+        spoken = f"{hour} oh {minute[1]}"
+    else:
+        spoken = f"{hour} {minute}"
+    if ampm:
+        spoken += " " + ampm.strip().replace(".", "").lower()
+    return spoken
+
+
+def normalize_for_speech(text):
+    """Rewrite numbers, units, times and phone numbers into words the engine reads correctly."""
+    text = _PHONE.sub(_say_phone, text)
+    text = _MONEY_MAGNITUDE.sub(
+        lambda m: f"{m.group(1)} {_MAGNITUDES[m.group(2).lower()]} dollars", text)
+    text = _PER_UNIT.sub(
+        lambda m: (" dollars" if m.group(1) else "") + " per " + _UNITS[m.group(2)][0], text)
+    text = _NUMBER_UNIT.sub(_say_unit, text)
+    text = _NEGATIVE.sub("minus ", text)
+    text = _RANGE.sub(r"\1 to \2", text)
+    text = _TIME.sub(_say_time, text)
+    text = _DECIMAL.sub(lambda m: f"{m.group(1)} point {' '.join(m.group(2))}", text)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -895,12 +993,22 @@ def generate_audio_chunks(text):
     sample_rate = get_sample_rate()
 
     if TTS_ENGINE == "kokoro":
-        for gs, ps, audio in tts_engine_obj(text, voice=current_voice, speed=1.0):
-            if hasattr(audio, "numpy"):
-                audio = audio.numpy()
-            if current_speed != 1.0:
-                audio = time_stretch_wsola(audio, current_speed, sample_rate)
-            yield audio
+        # clean_text_for_speech leaves "\n" between spoken lines and "\n\n" between
+        # paragraphs. Speak each line separately and put a short silence between them:
+        # Kokoro's own pause after a period is brief, so list items ran together.
+        parts = re.split(r"(\n+)", text)
+        for i in range(0, len(parts), 2):
+            segment = parts[i].strip()
+            if segment:
+                for gs, ps, audio in tts_engine_obj(segment, voice=current_voice, speed=1.0):
+                    if hasattr(audio, "numpy"):
+                        audio = audio.numpy()
+                    if current_speed != 1.0:
+                        audio = time_stretch_wsola(audio, current_speed, sample_rate)
+                    yield audio
+            if i + 1 < len(parts):
+                pause = PARAGRAPH_PAUSE_S if len(parts[i + 1]) > 1 else LINE_PAUSE_S
+                yield np.zeros(int(sample_rate * pause / current_speed), dtype=np.float32)
     elif TTS_ENGINE == "piper":
         for chunk in tts_engine_obj.synthesize(text):
             int_data = np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16)
@@ -1048,6 +1156,7 @@ def speak_text(text):
         update_tray_icon("speaking")
         pause_other_media()   # pause Spotify/video/etc. while we speak
         play_start_sound()
+        text = normalize_for_speech(text)
         log(f'Speaking: "{text[:80]}{"..." if len(text) > 80 else ""}"')
 
         sample_rate = get_sample_rate()

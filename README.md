@@ -201,6 +201,13 @@ Full list: https://huggingface.co/hexgrad/Kokoro-82M
 **Mode 1 (Read selected text):**
 You select text in any window. When you press Ctrl+Alt+R, the tool copies the selected text (simulates Ctrl+C, or ⌘C on macOS), sends it to the TTS engine, and plays the audio through your speakers.
 
+**Before speaking (both modes):** the text is tidied so it reads like a person would say it.
+- Each list item or heading is spoken as its own line, with a short pause after it. Bullet markers (`-`, `•`, `1.`) are dropped.
+- Sentences that a PDF or OCR wrapped across lines are joined back together.
+- Numbers, units, times and phone numbers are rewritten into words, because Kokoro misreads some formats. For example, `-$42.10` becomes "minus $42.10", `3.10` becomes "3 point 1 0", `$14,800/MWh` becomes "$14,800 per megawatt hour", `7:00 pm` becomes "7 pm", and `1.24 GW` becomes "1 point 2 4 gigawatts".
+
+The rules live in `normalize_for_speech()` in `tts_reader.py`. To add a unit, extend the `_UNITS` table there.
+
 **Mode 2 (OCR screen region):**
 When you press Ctrl+Alt+O, the screen dims and your cursor becomes a crosshair. Drag a rectangle over any text (even in images or games). When you release, the tool takes a screenshot of that region, runs OCR (Windows built-in OCR, Apple Vision on macOS, or Tesseract on Linux), and reads the result aloud.
 
