@@ -750,44 +750,72 @@ def ensure_piper_model():
 import re
 
 _BULLET_MARKER = re.compile(r"^(?:[-–•·▪◦‣*]|\d{1,2}[.)])\s+")
+# Words a list item or heading never ends on: a line ending in one must wrap onto the next.
+_WRAP_WORDS = {"a", "an", "the", "and", "or", "but", "nor", "of", "to", "in", "on", "at", "by",
+               "for", "from", "with", "into", "onto", "than", "that", "which", "who", "whose",
+               "is", "are", "was", "were", "be", "been", "has", "have", "had", "as", "if",
+               "its", "their", "our", "your", "his", "her", "this", "these", "those", "such"}
 
 
 def clean_text_for_speech(text):
     """Clean up line structure so it is spoken with natural pauses.
 
     The result keeps one "\\n" per spoken line (list items, headings) and "\\n\\n" per
-    paragraph; generate_audio_chunks turns those into short pauses. Specifically:
-      - A line that doesn't end a sentence (no . ! ?) and is followed by a line starting with
-        a lowercase letter is a sentence wrapped across lines (PDFs, OCR): it is joined to the
-        next line with a space, so the sentence isn't chopped in half. (A wrap just before a
-        capitalised word still gets a period: from the text alone it looks like a list item.)
-      - Any other line without closing punctuation (a bullet, a heading) gets a period, so
-        the engine ends it like a sentence.
+    paragraph; generate_audio_chunks turns those into short pauses. Text is handled one
+    block at a time (blocks are separated by blank lines):
+      - A block is wrapped prose (a paragraph copied from a PDF, or OCR output) if it has no
+        bullet markers and at least one line that doesn't end a sentence (no . ! ?) carries
+        on into a line starting with a lowercase letter, or ends on a word like "the" or "of"
+        that no list item ends on. List items never do that. All of a
+        prose block's lines are joined with spaces, including wraps just before a
+        capitalised word ("...the National Electricity / Market are..."), which a line-by-line
+        rule can't tell apart from a list item.
+      - In any other block (lists, headings), a line that carries on in lowercase is still
+        joined to the next; every other line is spoken on its own, and gets a period if it
+        has no closing punctuation, so the engine ends it like a sentence.
       - Leading bullet markers ("- ", "• ", "1. ") are dropped; they aren't meant to be read.
     """
-    lines = [_BULLET_MARKER.sub("", line.strip()) for line in text.splitlines()]
-
     # Characters that already signal a pause to the TTS engine
     pause_punctuation = ".!?;:,"
 
-    result = ""
-    for i, line in enumerate(lines):
-        if not line:
-            # Blank line = paragraph break (only once we have some text)
-            if result:
-                result = result.rstrip(" \n") + "\n\n"
+    blocks, current = [], []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped:
+            current.append(stripped)
+        elif current:
+            blocks.append(current)
+            current = []
+    if current:
+        blocks.append(current)
+
+    spoken_blocks = []
+    for block in blocks:
+        has_markers = any(_BULLET_MARKER.match(line) for line in block)
+        lines = [_BULLET_MARKER.sub("", line) for line in block]
+        lines = [line for line in lines if line]
+        if not lines:
             continue
+        continues = [bool(nxt) and line[-1] not in ".!?"
+                     and (nxt[:1].islower() or line.split()[-1].lower() in _WRAP_WORDS)
+                     for line, nxt in zip(lines, lines[1:] + [""])]
+        is_prose = not has_markers and any(continues)
 
-        result += line
-        nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        if line[-1] not in ".!?" and nxt[:1].islower():
-            result += " "           # wrapped sentence: carry on into the next line
-        else:
-            if line[-1] not in pause_punctuation:
-                result += "."
-            result += "\n"
+        out = ""
+        for line, cont in zip(lines, continues):
+            out += line
+            if is_prose or cont:
+                out += " "          # wrapped sentence: carry on into the next line
+            else:
+                if line[-1] not in pause_punctuation:
+                    out += "."
+                out += "\n"
+        out = out.strip()
+        if is_prose and out[-1] not in pause_punctuation:
+            out += "."
+        spoken_blocks.append(out)
 
-    return result.strip()
+    return "\n\n".join(spoken_blocks)
 
 
 # ---------------------------------------------------------------------------
