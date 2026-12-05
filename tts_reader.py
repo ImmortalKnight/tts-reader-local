@@ -757,9 +757,10 @@ def clean_text_for_speech(text):
 
     The result keeps one "\\n" per spoken line (list items, headings) and "\\n\\n" per
     paragraph; generate_audio_chunks turns those into short pauses. Specifically:
-      - A line that ends without punctuation and is followed by a line starting with a
-        lowercase letter is a sentence wrapped across lines (PDFs, OCR): it is joined to the
-        next line with a space, so the sentence isn't chopped in half.
+      - A line that doesn't end a sentence (no . ! ?) and is followed by a line starting with
+        a lowercase letter is a sentence wrapped across lines (PDFs, OCR): it is joined to the
+        next line with a space, so the sentence isn't chopped in half. (A wrap just before a
+        capitalised word still gets a period: from the text alone it looks like a list item.)
       - Any other line without closing punctuation (a bullet, a heading) gets a period, so
         the engine ends it like a sentence.
       - Leading bullet markers ("- ", "• ", "1. ") are dropped; they aren't meant to be read.
@@ -779,7 +780,7 @@ def clean_text_for_speech(text):
 
         result += line
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        if line[-1] not in pause_punctuation and nxt[:1].islower():
+        if line[-1] not in ".!?" and nxt[:1].islower():
             result += " "           # wrapped sentence: carry on into the next line
         else:
             if line[-1] not in pause_punctuation:
@@ -833,6 +834,7 @@ _NUMBER = r"\d[\d,]*(?:\.\d+)?"
 
 _PHONE = re.compile(r"(?<![\w+])((?:\+\d{1,3}|0\d{1,3})(?: \d{2,4}){2,3})(?!\w)")
 _MONEY_MAGNITUDE = re.compile(r"\$(\d+(?:\.\d+)?)\s?(bn|billion|b|mn|million|m|k)\b", re.I)
+_UNIT_PAIR = re.compile(rf"({_NUMBER}\s?(?:{_UNIT_ALT}))\s?/\s?(?={_NUMBER}\s?(?:{_UNIT_ALT})(?!\w))")
 _PER_UNIT = re.compile(rf"(\$?)/({_UNIT_ALT})(?!\w)")
 _NUMBER_UNIT = re.compile(rf"(?<![\w.])({_NUMBER})\s?({_UNIT_ALT})(?![\w/])")
 _NEGATIVE = re.compile(r"(?<![\w.])[-−](?=\$?\d)")
@@ -863,7 +865,7 @@ _TLDS = ("com|org|net|io|ai|co|dev|app|gov|edu|au|uk|nz|ca|us|de|fr|cn|jp|in|eu|
 _EMAIL = re.compile(r"(?<![\w.+-])([\w.+-]+)@([\w-]+(?:\.[\w-]+)+)(?![\w-])")
 _URL = re.compile(
     rf"(?<![\w@/.-])(?:https?://)?(?:www\.)?((?:[a-z0-9-]+\.)+(?:{_TLDS}))(?![\w-])"
-    r"(/[^\s?#]*)?(?:[?#]\S*)?", re.I)
+    r"(/[^\s?#]*)?([?#]\S*)?", re.I)
 _FILE = re.compile(
     rf"(?<![\w@/.\\-])((?:[\w-]+[/\\])*[\w-]+(?:\.[\w-]+)*)\.({'|'.join(_FILE_EXT_SPOKEN)})(?![\w-])",
     re.I)
@@ -903,11 +905,13 @@ def _say_email(m):
 
 
 def _say_url(m):
-    domain, path = m.group(1), m.group(2) or ""
-    trail = ""
-    while path and path[-1] in ".,;:!)'\"":   # sentence punctuation, not part of the path
-        trail = path[-1] + trail
-        path = path[:-1]
+    domain, path, query = m.group(1), m.group(2) or "", m.group(3) or ""
+    # Sentence punctuation after the address isn't part of it: give it back. The query string
+    # ("?ref=newsletter") and fragment ("#top") are dropped, so only their tail matters.
+    tail_source = query or path
+    trail = tail_source[len(tail_source.rstrip(".,;:!)'\"")):]
+    if not query:
+        path = path[:len(path) - len(trail)]
     spoken = " dot ".join(_say_words(p, domain_label=True) for p in domain.split("."))
     for seg in (s for s in path.split("/") if s):
         spoken += " slash " + _say_file_or_words(seg)
@@ -974,6 +978,7 @@ def normalize_for_speech(text):
     text = _PHONE.sub(_say_phone, text)
     text = _MONEY_MAGNITUDE.sub(
         lambda m: f"{m.group(1)} {_MAGNITUDES[m.group(2).lower()]} dollars", text)
+    text = _UNIT_PAIR.sub(lambda m: m.group(1) + ", ", text)   # "100 MW / 200 MWh": a size pair, not "per"
     text = _PER_UNIT.sub(
         lambda m: (" dollars" if m.group(1) else "") + " per " + _UNITS[m.group(2)][0], text)
     text = _NUMBER_UNIT.sub(_say_unit, text)
