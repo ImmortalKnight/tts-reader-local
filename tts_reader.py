@@ -842,6 +842,95 @@ _DECIMAL = re.compile(r"(?<![\d$£€,.])(\d+)\.(\d+)(?!\d|\.\d)")
 _MAGNITUDES = {"bn": "billion", "billion": "billion", "b": "billion",
                "mn": "million", "million": "million", "m": "million", "k": "thousand"}
 
+# File names, web addresses, emails and version numbers. Kokoro reads the parts of these
+# fine ("tts_reader" -> "TTS reader", "py" -> "pie") but treats every "." as a sentence
+# break, so "tts_reader.py" came out as "TTS Reader, pi" and "huggingface.co" as
+# "hugging face, co". "v2.1" lost its "point", and "Python 3.12" was "three point one two".
+_FILE_EXT_SPOKEN = {  # extension -> how to say it; extensions not listed are said as written
+    "py": "py", "md": "md", "txt": "text", "json": "json", "csv": "csv", "pdf": "pdf",
+    "html": "html", "htm": "htm", "css": "css", "js": "js", "ts": "ts", "tsx": "tsx",
+    "jsx": "jsx", "yaml": "yaml", "yml": "yaml", "toml": "toml", "ini": "ini", "cfg": "cfg",
+    "log": "log", "bat": "bat", "ps1": "ps1", "exe": "exe", "dll": "dll", "zip": "zip",
+    "docx": "docx", "xlsx": "xlsx", "pptx": "pptx", "png": "png", "jpg": "jpeg",
+    "jpeg": "jpeg", "gif": "gif", "svg": "svg", "wav": "wave", "mp3": "mp3", "mp4": "mp4",
+    "ipynb": "I P Y N B", "gguf": "gguf", "onnx": "onnx", "safetensors": "safetensors",
+    "rs": "rs", "sql": "sql", "xml": "xml", "sh": "sh",
+}
+# Web domains need a recognised ending, so ordinary "word.word" typos aren't caught. File
+# extensions are matched first, so "README.md" is a file, not a domain.
+_TLDS = ("com|org|net|io|ai|co|dev|app|gov|edu|au|uk|nz|ca|us|de|fr|cn|jp|in|eu|xyz|info|tv"
+         "|gg|ly")
+_EMAIL = re.compile(r"(?<![\w.+-])([\w.+-]+)@([\w-]+(?:\.[\w-]+)+)(?![\w-])")
+_URL = re.compile(
+    rf"(?<![\w@/.-])(?:https?://)?(?:www\.)?((?:[a-z0-9-]+\.)+(?:{_TLDS}))(?![\w-])"
+    r"(/[^\s?#]*)?(?:[?#]\S*)?", re.I)
+_FILE = re.compile(
+    rf"(?<![\w@/.\\-])((?:[\w-]+[/\\])*[\w-]+(?:\.[\w-]+)*)\.({'|'.join(_FILE_EXT_SPOKEN)})(?![\w-])",
+    re.I)
+_VERSION = re.compile(r"\b(version|ver\.|v|python|py|node|release)\s?(-?)(\d+(?:\.\d+)+)\b", re.I)
+
+
+# Two-letter name parts Kokoro would read as a word ("au" -> "oh", "ai" -> "eye"): spell them.
+_SPELL_OUT = {"ai": "A I", "au": "A U", "io": "I O", "uk": "U K", "nz": "N Z", "us": "U S",
+              "eu": "E U", "tv": "T V", "gg": "G G", "ly": "L Y", "de": "D E", "fr": "F R",
+              "cn": "C N", "jp": "J P", "ca": "C A", "in": "I N"}
+
+
+def _say_words(part, domain_label=False):
+    """'gradium-ai' -> 'gradium A I': hyphens and underscores become spaces.
+
+    ALL-CAPS words of 5+ letters are lowercased so they are read as words ("README",
+    "CHECKLIST"); Kokoro spells out anything in capitals. "ai" is always spelled out; other
+    two-letter codes ("au", "uk", "io") only as a web-domain label, where they can't be words.
+    """
+    words = []
+    for w in re.split(r"[-_]+", part):
+        if not w:
+            continue
+        low = w.lower()
+        if low == "ai" or (domain_label and low in _SPELL_OUT):
+            w = _SPELL_OUT[low]
+        elif w.isupper() and len(w) >= 5:
+            w = low
+        words.append(w)
+    return " ".join(words)
+
+
+def _say_email(m):
+    user, domain = m.group(1), m.group(2)
+    return (" dot ".join(_say_words(p) for p in user.split("."))
+            + " at " + " dot ".join(_say_words(p, domain_label=True) for p in domain.split(".")))
+
+
+def _say_url(m):
+    domain, path = m.group(1), m.group(2) or ""
+    trail = ""
+    while path and path[-1] in ".,;:!)'\"":   # sentence punctuation, not part of the path
+        trail = path[-1] + trail
+        path = path[:-1]
+    spoken = " dot ".join(_say_words(p, domain_label=True) for p in domain.split("."))
+    for seg in (s for s in path.split("/") if s):
+        spoken += " slash " + _say_file_or_words(seg)
+    return spoken + trail
+
+
+def _say_file_or_words(seg):
+    m = _FILE.fullmatch(seg)
+    return _say_file(m) if m else " dot ".join(_say_words(p) for p in seg.split("."))
+
+
+def _say_file(m):
+    path, ext = m.group(1), m.group(2)
+    parts = re.split(r"[/\\]", path)
+    name = " slash ".join(" dot ".join(_say_words(p) for p in part.split(".")) for part in parts)
+    return f"{name} dot {_FILE_EXT_SPOKEN[ext.lower()]}"
+
+
+def _say_version(m):
+    word, dash, number = m.group(1), m.group(2), m.group(3)
+    spoken = " point ".join(number.split("."))
+    return f"{word} {'dash ' if dash else ''}{spoken}"
+
 
 def _say_phone(m):
     groups = m.group(1).split(" ")
@@ -875,7 +964,13 @@ def _say_time(m):
 
 
 def normalize_for_speech(text):
-    """Rewrite numbers, units, times and phone numbers into words the engine reads correctly."""
+    """Rewrite numbers, units, times, phone numbers, file names, web addresses and version
+    numbers into words the engine reads correctly."""
+    # Addresses and names first: they contain dots and digits the number rules would grab.
+    text = _EMAIL.sub(_say_email, text)
+    text = _URL.sub(_say_url, text)
+    text = _FILE.sub(_say_file, text)
+    text = _VERSION.sub(_say_version, text)
     text = _PHONE.sub(_say_phone, text)
     text = _MONEY_MAGNITUDE.sub(
         lambda m: f"{m.group(1)} {_MAGNITUDES[m.group(2).lower()]} dollars", text)
