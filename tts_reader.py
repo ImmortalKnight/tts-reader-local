@@ -185,10 +185,49 @@ SPEED_MIN = 0.5
 SPEED_MAX = 3.0
 SPEED_STEP = 0.05
 
+_PIPER_QUALITY_RE = re.compile(r"-(?:x_low|low|medium|high)$", re.IGNORECASE)
+_PIPER_LOCALE_RE = re.compile(r"^([a-z]{2}_[A-Z]{2})-")
+
+
+def discover_piper_voices():
+    """Scan voices/*.onnx and return ({voice_id: onnx_path}, [(display_name, voice_id), ...])."""
+    voices_dir = os.path.join(SCRIPT_DIR, "voices")
+    path_map = {}
+    menu_entries = []
+    seen_ids = set()
+    if not os.path.isdir(voices_dir):
+        return path_map, menu_entries
+    for fname in sorted(os.listdir(voices_dir)):
+        if not fname.lower().endswith(".onnx"):
+            continue
+        full_path = os.path.join(voices_dir, fname)
+        stem = fname[:-5]
+        m_loc = _PIPER_LOCALE_RE.match(stem)
+        locale = m_loc.group(1) if m_loc else ""
+        base = _PIPER_QUALITY_RE.sub("", _PIPER_LOCALE_RE.sub("", stem))
+        vid = base.lower()
+        if vid in seen_ids or not vid:
+            vid = stem.lower()
+        seen_ids.add(vid)
+        path_map[vid] = full_path
+        path_map[stem.lower()] = full_path
+        pretty = base.replace("_", " ").replace("-", " ").title()
+        label = f"{pretty} ({locale})" if locale else pretty
+        menu_entries.append((label, vid))
+    return path_map, menu_entries
+
+
+def get_voice_catalog():
+    """Return full voice catalog with auto-discovered local Piper voices + Kokoro voices."""
+    catalog = {}
+    _, piper_entries = discover_piper_voices()
+    if piper_entries:
+        catalog["Piper (Local)"] = piper_entries
+    catalog.update(KOKORO_VOICES)
+    return catalog
+
+
 KOKORO_VOICES = {
-    "Special": [
-        ("Jarvis (Piper)", "jarvis"),
-    ],
     "American Female": [
         ("Alloy",   "af_alloy"),
         ("Aoede",   "af_aoede"),
@@ -651,7 +690,7 @@ def server_is_alive():
 
 
 def synthesize_via_server(sentence, voice, speed):
-    """Call the running Kokoro/Jarvis bridge on 127.0.0.1:8300."""
+    """Call the running Kokoro/Piper bridge on 127.0.0.1:8300."""
     payload = json.dumps({
         "model": "kokoro",
         "voice": voice,
@@ -670,19 +709,17 @@ def synthesize_via_server(sentence, voice, speed):
     audio, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
     if audio.ndim > 1:
         audio = audio[:, 0]
-    if voice == "jarvis" and abs(speed - 1.0) >= 0.01:
+    piper_map, _ = discover_piper_voices()
+    if voice.lower() in piper_map and abs(speed - 1.0) >= 0.01:
         audio = time_stretch_wsola(audio, speed, sr)
     return audio, int(sr)
 
 
 def synthesize_local(sentence, voice, speed):
     """Fallback local inference when kokoro_server.py is not running."""
-    if voice == "jarvis" or TTS_ENGINE == "piper":
-        model_path = (
-            os.path.join(SCRIPT_DIR, "voices", "jarvis-medium.onnx")
-            if voice == "jarvis"
-            else os.path.join(SCRIPT_DIR, PIPER_MODEL)
-        )
+    piper_map, _ = discover_piper_voices()
+    if voice.lower() in piper_map or TTS_ENGINE == "piper":
+        model_path = piper_map.get(voice.lower(), os.path.join(SCRIPT_DIR, PIPER_MODEL))
         if model_path not in _local_piper_voices:
             log(f"Loading local Piper voice: {model_path}")
             from piper.voice import PiperVoice
@@ -1167,7 +1204,7 @@ def build_tray(app: QApplication, bridge: UIBridge):
     voice_group = QActionGroup(voice_menu)
     voice_group.setExclusive(True)
 
-    for group_name, voices in KOKORO_VOICES.items():
+    for group_name, voices in get_voice_catalog().items():
         sub = voice_menu.addMenu(group_name)
         for display_name, vid in voices:
             act = QAction(display_name, sub, checkable=True)
@@ -1210,7 +1247,7 @@ def main():
 
     hud = ReadingHUD(
         initial_speed=current_speed,
-        voice_catalog=KOKORO_VOICES,
+        voice_catalog=get_voice_catalog,
         current_voice=current_voice,
         hud_prefs=hud_prefs,
     )

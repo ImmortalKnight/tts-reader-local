@@ -741,13 +741,14 @@ class ReadingHUD(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(HUD_MENU_STYLESHEET)
 
-        # 1. Voice submenu
-        if self._voice_catalog:
+        # 1. Voice submenu (supports static dict or live callable)
+        catalog = self._voice_catalog() if callable(self._voice_catalog) else self._voice_catalog
+        if catalog:
             voice_menu = menu.addMenu("Voice")
             voice_menu.setStyleSheet(HUD_MENU_STYLESHEET)
             v_group = QActionGroup(voice_menu)
             v_group.setExclusive(True)
-            for group_name, voices in self._voice_catalog.items():
+            for group_name, voices in catalog.items():
                 sub = voice_menu.addMenu(group_name)
                 sub.setStyleSheet(HUD_MENU_STYLESHEET)
                 for display_name, vid in voices:
