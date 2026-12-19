@@ -242,6 +242,9 @@ _local_kokoro_pipelines = {}
 _local_piper_voices = {}
 _skip_delta = 0          # -1 for prev sentence, +1 for next sentence
 _skip_lock = threading.Lock()
+_speech_gen = 0
+_speech_gen_lock = threading.Lock()
+_active_speech_thread = None
 _ui_bridge = None
 _last_spoken_text = ""
 
@@ -744,9 +747,37 @@ def _open_output_stream(sample_rate):
         return s
 
 
-def speak_text(text):
+def _stop_current_speech(wait=True):
+    """Cancel any in-flight or paused speech and optionally wait for its stream to close."""
+    global is_speaking, is_paused, _speech_gen
+    with _speech_gen_lock:
+        _speech_gen += 1
+        t = _active_speech_thread
+    is_speaking = False
+    is_paused = False
+    if wait and t is not None and t.is_alive() and t is not threading.current_thread():
+        t.join(timeout=1.5)
+
+
+def start_speaking(text):
+    """Interrupt any current/paused reading and start speaking new text."""
+    global _speech_gen, _active_speech_thread
+    _stop_current_speech(wait=True)
+    with _speech_gen_lock:
+        _speech_gen += 1
+        gen = _speech_gen
+    t = threading.Thread(target=speak_text, args=(text, gen), daemon=True)
+    _active_speech_thread = t
+    t.start()
+
+
+def speak_text(text, gen=None):
     """Synthesize and play text sentence-by-sentence with Prev/Next support."""
     global is_processing, is_speaking, is_paused, _skip_delta, _last_spoken_text
+
+    if gen is None:
+        with _speech_gen_lock:
+            gen = _speech_gen
 
     _last_spoken_text = text
     is_processing = True
@@ -770,7 +801,8 @@ def speak_text(text):
 
     try:
         _ui_bridge.tray_state_changed.emit("speaking")
-        pause_other_media()
+        if not _paused_app_ids:
+            pause_other_media()
         play_start_sound()
         log(f'Speaking ({total} sentence{"s" if total != 1 else ""}, via {mode_str}): '
             f'"{text[:80]}{"..." if len(text) > 80 else ""}"')
@@ -779,7 +811,7 @@ def speak_text(text):
 
         idx = 0
         while 0 <= idx < total:
-            if not is_speaking:
+            if not is_speaking or gen != _speech_gen:
                 raise StopSpeaking()
 
             sent = sentences[idx]
@@ -790,7 +822,7 @@ def speak_text(text):
                 audio, sr = synthesize_sentence(sent, current_voice, current_speed, use_server)
                 cache[key] = (audio, sr)
 
-            if not is_speaking:
+            if not is_speaking or gen != _speech_gen:
                 raise StopSpeaking()
 
             # Pre-synthesize next sentence in background while current plays
@@ -799,9 +831,9 @@ def speak_text(text):
                 next_key = (next_idx, current_voice, round(current_speed, 2))
                 if next_key not in cache:
                     def _prefetch(ni=next_idx, nk=next_key, s_txt=sentences[next_idx],
-                                  v=current_voice, sp=current_speed, us=use_server):
+                                  v=current_voice, sp=current_speed, us=use_server, g=gen):
                         try:
-                            if is_speaking:
+                            if is_speaking and g == _speech_gen:
                                 cache[nk] = synthesize_sentence(s_txt, v, sp, us)
                         except Exception:
                             pass
@@ -820,7 +852,7 @@ def speak_text(text):
             offset = 0
             jumped = False
             while offset < len(audio):
-                if not is_speaking:
+                if not is_speaking or gen != _speech_gen:
                     raise StopSpeaking()
 
                 with _skip_lock:
@@ -831,13 +863,13 @@ def speak_text(text):
                         jumped = True
                         break
 
-                while is_paused and is_speaking:
+                while is_paused and is_speaking and gen == _speech_gen:
                     with _skip_lock:
                         if _skip_delta != 0:
                             break
                     time.sleep(0.04)
 
-                if not is_speaking:
+                if not is_speaking or gen != _speech_gen:
                     raise StopSpeaking()
 
                 end = offset + PLAYBACK_CHUNK_SAMPLES
@@ -847,7 +879,7 @@ def speak_text(text):
             if not jumped:
                 idx += 1
 
-        if stream is not None and is_speaking:
+        if stream is not None and is_speaking and gen == _speech_gen:
             stream.write(np.zeros(PLAYBACK_CHUNK_SAMPLES, dtype=np.float32))
 
     except StopSpeaking:
@@ -858,11 +890,12 @@ def speak_text(text):
         log(f"TTS error: {e}")
         write_error_log(e)
         play_error_sound()
-        _ui_bridge.tray_state_changed.emit("error")
-        time.sleep(1.5)
+        if gen == _speech_gen:
+            _ui_bridge.tray_state_changed.emit("error")
+            time.sleep(1.5)
 
     else:
-        if not was_stopped:
+        if not was_stopped and gen == _speech_gen:
             play_done_sound()
             log("Finished speaking.")
 
@@ -873,15 +906,17 @@ def speak_text(text):
                 stream.close()
             except Exception:
                 pass
-        is_processing = False
-        is_speaking = False
-        is_paused = False
-        if not was_stopped and hud_prefs.get("hud_keep_open", False):
-            _ui_bridge.reading_finished.emit()
-        else:
-            _ui_bridge.hide_hud.emit()
-        resume_other_media()
-        _ui_bridge.tray_state_changed.emit("ready")
+        # Only run teardown if we weren't superseded by a newer reading request
+        if gen == _speech_gen:
+            is_processing = False
+            is_speaking = False
+            is_paused = False
+            if not was_stopped and hud_prefs.get("hud_keep_open", False):
+                _ui_bridge.reading_finished.emit()
+            else:
+                _ui_bridge.hide_hud.emit()
+            resume_other_media()
+            _ui_bridge.tray_state_changed.emit("ready")
 
 
 # ---------------------------------------------------------------------------
@@ -889,8 +924,6 @@ def speak_text(text):
 # ---------------------------------------------------------------------------
 def on_read_selected():
     try:
-        if is_speaking or is_processing:
-            return
         log("Grabbing selected text...")
         release_modifiers()
 
@@ -923,7 +956,7 @@ def on_read_selected():
             return
 
         text = clean_text_for_speech(text)
-        threading.Thread(target=speak_text, args=(text,), daemon=True).start()
+        threading.Thread(target=start_speaking, args=(text,), daemon=True).start()
     except Exception as e:
         log(f"ERROR in on_read_selected: {e}")
         write_error_log(e)
@@ -934,8 +967,8 @@ def on_read_selected():
 # Mode 2: OCR screen region
 # ---------------------------------------------------------------------------
 def on_ocr_region():
-    if is_speaking or is_processing:
-        return
+    if is_speaking or is_paused:
+        _stop_current_speech(wait=False)
     log("Opening OCR region selector...")
     play_ocr_ready_sound()
     _ui_bridge.open_ocr.emit()
@@ -1003,7 +1036,7 @@ def capture_and_ocr(x, y, w, h):
 
             text = clean_text_for_speech(text)
             log(f'OCR result: "{text[:80]}{"..." if len(text) > 80 else ""}"')
-            speak_text(text)
+            start_speaking(text)
         except Exception as e:
             log(f"OCR error: {e}")
             write_error_log(e)
@@ -1037,7 +1070,7 @@ def toggle_pause():
         _ui_bridge.update_paused.emit(is_paused)
     elif not is_processing and _last_spoken_text:
         # If pill stayed open after finishing, Play / Spacebar replays it
-        threading.Thread(target=speak_text, args=(_last_spoken_text,), daemon=True).start()
+        threading.Thread(target=start_speaking, args=(_last_spoken_text,), daemon=True).start()
 
 
 def skip_sentence(delta):
