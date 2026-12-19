@@ -80,6 +80,9 @@ DEFAULT_HUD_PREFS = {
     "hud_transparent": True,
     "hud_opacity": 0.80,
     "hud_keep_open": False,
+    "hud_anchor_mode": "default",  # "default" | "sticky" | "anchored"
+    "hud_anchor_x": None,
+    "hud_anchor_y": None,
     "hud_show_eq": True,
     "hud_show_prev": True,
     "hud_show_play": True,
@@ -480,6 +483,9 @@ class ReadingHUD(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
 
         self._drag_offset: QPoint | None = None
+        self._drag_moved = False
+        self._last_drag_time = 0.0
+        self._last_drag_pos: QPoint | None = None
         self._fade_anim: QPropertyAnimation | None = None
         self._closing = False
         self._menu_open = False
@@ -636,17 +642,34 @@ class ReadingHUD(QWidget):
         self._apply_visibility_prefs(resize=False)
 
         self.adjustSize()
-        cursor_pos = QCursor.pos()
-        screen = QGuiApplication.screenAt(cursor_pos) or QGuiApplication.primaryScreen()
-        avail = screen.availableGeometry()
+        mode = self._prefs.get("hud_anchor_mode", "default")
+        ax = self._prefs.get("hud_anchor_x")
+        ay = self._prefs.get("hud_anchor_y")
 
-        w, h = self.width(), self.height()
-        x = cursor_pos.x() - w // 2
-        y = cursor_pos.y() + 22
-        if y + h > avail.bottom() - 8:
-            y = cursor_pos.y() - h - 18
+        use_saved = False
+        target_pos = None
 
-        self._move_clamped(QPoint(x, y))
+        if mode == "anchored" and ax is not None and ay is not None:
+            target_pos = QPoint(int(ax), int(ay))
+            use_saved = True
+        elif mode == "sticky" and self._last_drag_pos is not None:
+            if (time.monotonic() - self._last_drag_time) <= 5.0:
+                target_pos = QPoint(self._last_drag_pos)
+                use_saved = True
+
+        if use_saved and target_pos is not None:
+            self._move_clamped(target_pos)
+        else:
+            cursor_pos = QCursor.pos()
+            screen = QGuiApplication.screenAt(cursor_pos) or QGuiApplication.primaryScreen()
+            avail = screen.availableGeometry()
+            w, h = self.width(), self.height()
+            x = cursor_pos.x() - w // 2
+            y = cursor_pos.y() + 22
+            if y + h > avail.bottom() - 8:
+                y = cursor_pos.y() - h - 18
+            self._move_clamped(QPoint(x, y))
+
         self.setWindowOpacity(1.0)
         self.show()
         target = self._target_opacity()
@@ -781,6 +804,26 @@ class ReadingHUD(QWidget):
             vis_menu.addAction(act)
 
         menu.addSeparator()
+
+        # 4. Pill Anchor submenu
+        anchor_menu = menu.addMenu("Pill Anchor")
+        anchor_menu.setStyleSheet(HUD_MENU_STYLESHEET)
+        anchor_group = QActionGroup(anchor_menu)
+        anchor_group.setExclusive(True)
+        cur_anchor = self._prefs.get("hud_anchor_mode", "default")
+        for label, mode_val in [
+            ("Default (near cursor)", "default"),
+            ("Sticky (5s after move)", "sticky"),
+            ("Anchored (last position)", "anchored"),
+        ]:
+            act = QAction(label, anchor_menu, checkable=True)
+            act.setChecked(cur_anchor == mode_val)
+            act.triggered.connect(
+                lambda checked, m=mode_val: self._on_pick_anchor_mode(m)
+            )
+            anchor_group.addAction(act)
+            anchor_menu.addAction(act)
+
         keep_act = QAction("Keep Open", menu, checkable=True)
         keep_act.setChecked(bool(self._prefs.get("hud_keep_open", False)))
         keep_act.triggered.connect(
@@ -805,6 +848,13 @@ class ReadingHUD(QWidget):
         self._prefs["hud_transparent"] = value < 0.99
         self._update_pref("hud_opacity", value)
 
+    def _on_pick_anchor_mode(self, mode: str):
+        if mode == "anchored" and self.isVisible():
+            pos = self.pos()
+            self._prefs["hud_anchor_x"] = pos.x()
+            self._prefs["hud_anchor_y"] = pos.y()
+        self._update_pref("hud_anchor_mode", mode)
+
     # -- Keyboard & Dragging ------------------------------------------------
 
     def keyPressEvent(self, event):
@@ -822,15 +872,25 @@ class ReadingHUD(QWidget):
             self.activateWindow()
             self.setFocus()
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_moved = False
             event.accept()
 
     def mouseMoveEvent(self, event):
         if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
             self.move(event.globalPosition().toPoint() - self._drag_offset)
+            self._drag_moved = True
             event.accept()
 
     def mouseReleaseEvent(self, event):
+        if self._drag_offset is not None and self._drag_moved:
+            pos = self.pos()
+            self._last_drag_pos = QPoint(pos)
+            self._last_drag_time = time.monotonic()
+            self._prefs["hud_anchor_x"] = pos.x()
+            self._prefs["hud_anchor_y"] = pos.y()
+            self.hud_prefs_changed.emit(dict(self._prefs))
         self._drag_offset = None
+        self._drag_moved = False
 
 
 class _PillSurface(QWidget):
