@@ -218,8 +218,26 @@ def discover_piper_voices():
 
 
 def get_voice_catalog():
-    """Return full voice catalog with auto-discovered local Piper voices + Kokoro voices."""
+    """Return full voice catalog with Pocket TTS, Qwen3-TTS, Piper, and Kokoro voices."""
     catalog = {}
+    catalog["Pocket TTS (CPU)"] = [
+        ("Alba (Female)",    "pocket:alba"),
+        ("Marius (Male)",    "pocket:marius"),
+        ("Javert (Male)",    "pocket:javert"),
+        ("Jean (Male)",      "pocket:jean"),
+        ("Fantine (Female)", "pocket:fantine"),
+        ("Cosette (Female)", "pocket:cosette"),
+        ("Eponine (Female)", "pocket:eponine"),
+        ("Azelma (Female)",  "pocket:azelma"),
+    ]
+    catalog["Qwen3-TTS 1.7B (Auto GPU)"] = [
+        ("Aiden (US Male)",      "qwen:aiden"),
+        ("Ryan (Dynamic Male)",  "qwen:ryan"),
+        ("Vivian (Female)",      "qwen:vivian"),
+        ("Serena (Female)",      "qwen:serena"),
+        ("Dylan (Male)",         "qwen:dylan"),
+        ("Eric (Male)",          "qwen:eric"),
+    ]
     _, piper_entries = discover_piper_voices()
     if piper_entries:
         catalog["Piper (Local)"] = piper_entries
@@ -704,13 +722,19 @@ def synthesize_via_server(sentence, voice, speed):
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=120) as resp:
         wav_bytes = resp.read()
     audio, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
     if audio.ndim > 1:
         audio = audio[:, 0]
     piper_map, _ = discover_piper_voices()
-    if voice.lower() in piper_map and abs(speed - 1.0) >= 0.01:
+    v_low = voice.lower()
+    needs_wsola = (
+        v_low in piper_map
+        or v_low.startswith("pocket:")
+        or v_low.startswith("qwen:")
+    )
+    if needs_wsola and abs(speed - 1.0) >= 0.01:
         audio = time_stretch_wsola(audio, speed, sr)
     return audio, int(sr)
 
