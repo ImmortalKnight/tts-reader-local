@@ -35,7 +35,7 @@ While speaking, a frameless translucent pill floats near your cursor (without st
 - **Playback & navigation:** Animated speaking indicator, **Prev / Play-Pause / Next** sentence buttons, live edge-faded scrolling text, subtle bottom progress bar, **Speed chip** (left-click faster, `Shift`+click slower, scroll wheel `±0.05×`), and **Close** button.
 - **Drag anywhere** on the pill to reposition it (automatically clamped inside monitor bounds).
 - **Right-click the pill** for live customization (all saved automatically to `config.json`):
-  - **Voice** — Switch between Kokoro voices and Piper (`Jarvis`)
+  - **Voice** — Switch between Kokoro voices, auto-discovered local Piper (`.onnx`) voices, and server-backed Pocket TTS / Qwen3-TTS voices
   - **Transparency** — Toggle transparency and pick opacity (`100%`, `90%`, `80%`, `70%`, `60%`); pops in opaque and smoothly settles to your chosen opacity
   - **Show / Hide** — Individually toggle Equalizer, Prev Button, Play / Pause, Next Button, Live Text, Speed Chip, Close Button, and Progress Bar (pill width shrinks automatically when Live Text or buttons are hidden)
   - **Pill Anchor** — Choose how the pill positions itself:
@@ -189,7 +189,7 @@ Per-PC settings are stored in `config.json` (in the same folder as the script). 
 |---------|-------------|---------|
 | `tts_engine` | Fallback local TTS engine | `"kokoro"` (high quality) or `"piper"` (lightweight CPU) |
 | `tts_server_url` | Optional OpenAI-compatible local `/v1/audio/speech` server (uses 0 extra VRAM when running; falls back to local engine automatically if offline) | Default: `"http://127.0.0.1:8300"`, or `""` to disable |
-| `kokoro_voice` | Voice name | Kokoro voice ID (below) or `"jarvis"` (Piper) |
+| `kokoro_voice` | Voice name | Kokoro voice ID (below), local Piper voice (e.g. `"jarvis"`), or server voice (`"pocket:alba"`, `"qwen:aiden"`) |
 | `kokoro_speed` | Speech speed | `0.5` – `3.0` (`1.0` = normal) |
 | `kokoro_device` | Compute device for local Kokoro | `"cuda"` (NVIDIA desktop), `"cpu"` (macOS / laptops), `"mps"` (Apple GPU, not recommended) |
 | `piper_model` | Path to Piper voice file | Default: `voices/en_US-lessac-high.onnx` |
